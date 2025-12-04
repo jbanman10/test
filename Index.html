@@ -1,0 +1,596 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, collection, query, onSnapshot, addDoc, updateDoc, deleteDoc, serverTimestamp, orderBy } from 'firebase/firestore';
+import { Plus, X, Trash2, Calendar, HardHat, ChevronsRight, Loader, LogOut, Check } from 'lucide-react';
+
+// --- FIREBASE SETUP CONSTANTS ---
+// These are globally provided by the environment, but we add fallbacks for local development.
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+// Helper to convert Firestore timestamp to a readable date/time string
+const formatTimestamp = (timestamp) => {
+  if (!timestamp || !timestamp.toDate) return 'Loading...';
+  const date = timestamp.toDate();
+  return date.toLocaleString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  });
+};
+
+// Helper to calculate total volume for a set or exercise
+const calculateSetVolume = (set) => (set.weight || 0) * (set.reps || 0);
+
+// Helper for exponential backoff retry logic for fetch
+const fetchWithRetry = async (url, options, retries = 3) => {
+  for (let i = 0; i < retries; i++) {
+    try {
+      const response = await fetch(url, options);
+      if (response.ok) return response;
+      throw new Error(`HTTP error! status: ${response.status}`);
+    } catch (error) {
+      if (i === retries - 1) throw error;
+      const delay = Math.pow(2, i) * 1000;
+      console.warn(`Request failed, retrying in ${delay / 1000}s...`, error);
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+};
+
+
+// Main App Component
+const App = () => {
+  const [db, setDb] = useState(null);
+  const [auth, setAuth] = useState(null);
+  const [userId, setUserId] = useState(null);
+  const [isAuthReady, setIsAuthReady] = useState(false);
+  const [workouts, setWorkouts] = useState([]);
+  const [activeWorkout, setActiveWorkout] = useState(null);
+  const [viewMode, setViewMode] = useState('current'); // 'current' or 'history'
+  const [isLoading, setIsLoading] = useState(true);
+
+  // 1. Initialize Firebase and Auth
+  useEffect(() => {
+    try {
+      const app = initializeApp(firebaseConfig);
+      const firestore = getFirestore(app);
+      const firebaseAuth = getAuth(app);
+      setDb(firestore);
+      setAuth(firebaseAuth);
+
+      // Log level for debugging Firestore issues
+      // import { setLogLevel } from 'firebase/firestore';
+      // setLogLevel('debug');
+
+      // Set up authentication listener
+      const unsubscribe = onAuthStateChanged(firebaseAuth, async (user) => {
+        if (user) {
+          setUserId(user.uid);
+        } else {
+          // If no user, sign in anonymously or use custom token
+          try {
+            if (initialAuthToken) {
+              await signInWithCustomToken(firebaseAuth, initialAuthToken);
+            } else {
+              await signInAnonymously(firebaseAuth);
+            }
+          } catch (error) {
+            console.error("Firebase Auth Error:", error);
+            // Fallback for UI if auth fails completely
+            setUserId('anonymous-user-' + crypto.randomUUID().substring(0, 8));
+          }
+        }
+        setIsAuthReady(true);
+        setIsLoading(false);
+      });
+
+      return () => unsubscribe();
+    } catch (e) {
+      console.error("Firebase initialization failed:", e);
+      setIsAuthReady(true);
+      setIsLoading(false);
+    }
+  }, []);
+
+  // 2. Fetch Workouts when DB and Auth is ready
+  useEffect(() => {
+    if (!db || !userId || !isAuthReady) return;
+
+    // Define the path to the user's private collection
+    const workoutsCollectionRef = collection(db, 'artifacts', appId, 'users', userId, 'workouts');
+    
+    // Query for all workouts, ordered by start time
+    // NOTE: Avoiding orderBy(timestamp, 'desc') to prevent index requirement issues.
+    // We will sort client-side.
+    const q = query(workoutsCollectionRef);
+
+    const unsubscribe = onSnapshot(q, (snapshot) => {
+      const loadedWorkouts = [];
+      snapshot.forEach((doc) => {
+        const data = doc.data();
+        // Ensure data consistency for exercises and sets
+        const exercises = Array.isArray(data.exercises) ? data.exercises : [];
+        const processedExercises = exercises.map(ex => ({
+          ...ex,
+          sets: Array.isArray(ex.sets) ? ex.sets.map(set => ({
+            ...set,
+            // Ensure numeric values are numbers, not strings from input
+            weight: Number(set.weight || 0),
+            reps: Number(set.reps || 0)
+          })) : []
+        }));
+
+        loadedWorkouts.push({
+          id: doc.id,
+          ...data,
+          exercises: processedExercises
+        });
+      });
+      
+      // Sort by timestamp descending (most recent first)
+      loadedWorkouts.sort((a, b) => {
+        const timeA = a.startTime?.toMillis() || 0;
+        const timeB = b.startTime?.toMillis() || 0;
+        return timeB - timeA;
+      });
+
+      setWorkouts(loadedWorkouts);
+      
+      // Attempt to restore/find an active workout
+      const currentWorkout = loadedWorkouts.find(w => !w.endTime);
+      setActiveWorkout(currentWorkout || null);
+      
+      if (!currentWorkout) {
+          setViewMode('history'); // Default to history if no active workout
+      }
+
+    }, (error) => {
+      console.error("Error fetching workouts:", error);
+    });
+
+    return () => unsubscribe();
+  }, [db, userId, isAuthReady]);
+
+  // --- ACTIONS ---
+
+  const startNewWorkout = useCallback(async () => {
+    if (!db || !userId) return;
+    try {
+      setIsLoading(true);
+      const workoutsCollectionRef = collection(db, 'artifacts', appId, 'users', userId, 'workouts');
+      const newWorkout = {
+        startTime: serverTimestamp(),
+        endTime: null,
+        exercises: [],
+        status: 'active'
+      };
+      await addDoc(workoutsCollectionRef, newWorkout);
+      // The onSnapshot listener will automatically update activeWorkout state
+      setViewMode('current');
+    } catch (e) {
+      console.error("Error starting new workout:", e);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [db, userId]);
+
+  const endWorkout = useCallback(async () => {
+    if (!db || !activeWorkout) return;
+    try {
+      setIsLoading(true);
+      const workoutDocRef = doc(db, 'artifacts', appId, 'users', userId, 'workouts', activeWorkout.id);
+      await updateDoc(workoutDocRef, {
+        endTime: serverTimestamp(),
+        status: 'completed'
+      });
+      setActiveWorkout(null);
+      setViewMode('history');
+    } catch (e) {
+      console.error("Error ending workout:", e);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [db, userId, activeWorkout]);
+
+  const addExercise = useCallback(async () => {
+    if (!db || !activeWorkout) return;
+    const newExercise = {
+      name: 'New Exercise',
+      sets: [],
+    };
+    const updatedExercises = [...activeWorkout.exercises, newExercise];
+    try {
+      const workoutDocRef = doc(db, 'artifacts', appId, 'users', userId, 'workouts', activeWorkout.id);
+      await updateDoc(workoutDocRef, { exercises: updatedExercises });
+    } catch (e) {
+      console.error("Error adding exercise:", e);
+    }
+  }, [db, userId, activeWorkout]);
+
+  const updateExerciseName = useCallback(async (exIndex, newName) => {
+    if (!db || !activeWorkout) return;
+    const updatedExercises = activeWorkout.exercises.map((ex, i) =>
+      i === exIndex ? { ...ex, name: newName } : ex
+    );
+    try {
+      const workoutDocRef = doc(db, 'artifacts', appId, 'users', userId, 'workouts', activeWorkout.id);
+      await updateDoc(workoutDocRef, { exercises: updatedExercises });
+    } catch (e) {
+      console.error("Error updating exercise name:", e);
+    }
+  }, [db, userId, activeWorkout]);
+
+  const deleteExercise = useCallback(async (exIndex) => {
+    if (!db || !activeWorkout) return;
+    const updatedExercises = activeWorkout.exercises.filter((_, i) => i !== exIndex);
+    try {
+      const workoutDocRef = doc(db, 'artifacts', appId, 'users', userId, 'workouts', activeWorkout.id);
+      await updateDoc(workoutDocRef, { exercises: updatedExercises });
+    } catch (e) {
+      console.error("Error deleting exercise:", e);
+    }
+  }, [db, userId, activeWorkout]);
+
+  const addSet = useCallback(async (exIndex) => {
+    if (!db || !activeWorkout) return;
+    const newSet = { weight: 0, reps: 0, completed: false };
+    const updatedExercises = activeWorkout.exercises.map((ex, i) =>
+      i === exIndex ? { ...ex, sets: [...ex.sets, newSet] } : ex
+    );
+    try {
+      const workoutDocRef = doc(db, 'artifacts', appId, 'users', userId, 'workouts', activeWorkout.id);
+      await updateDoc(workoutDocRef, { exercises: updatedExercises });
+    } catch (e) {
+      console.error("Error adding set:", e);
+    }
+  }, [db, userId, activeWorkout]);
+
+  const updateSet = useCallback(async (exIndex, setIndex, field, value) => {
+    if (!db || !activeWorkout) return;
+    const parsedValue = field === 'completed' ? Boolean(value) : (value === '' ? '' : Number(value));
+
+    const updatedExercises = activeWorkout.exercises.map((ex, i) => {
+      if (i === exIndex) {
+        const updatedSets = ex.sets.map((set, j) =>
+          j === setIndex ? { ...set, [field]: parsedValue } : set
+        );
+        return { ...ex, sets: updatedSets };
+      }
+      return ex;
+    });
+
+    try {
+      const workoutDocRef = doc(db, 'artifacts', appId, 'users', userId, 'workouts', activeWorkout.id);
+      await updateDoc(workoutDocRef, { exercises: updatedExercises });
+    } catch (e) {
+      console.error("Error updating set:", e);
+    }
+  }, [db, userId, activeWorkout]);
+
+  const deleteSet = useCallback(async (exIndex, setIndex) => {
+    if (!db || !activeWorkout) return;
+    const updatedExercises = activeWorkout.exercises.map((ex, i) => {
+      if (i === exIndex) {
+        const updatedSets = ex.sets.filter((_, j) => j !== setIndex);
+        return { ...ex, sets: updatedSets };
+      }
+      return ex;
+    });
+    try {
+      const workoutDocRef = doc(db, 'artifacts', appId, 'users', userId, 'workouts', activeWorkout.id);
+      await updateDoc(workoutDocRef, { exercises: updatedExercises });
+    } catch (e) {
+      console.error("Error deleting set:", e);
+    }
+  }, [db, userId, activeWorkout]);
+
+  // --- UI COMPONENTS ---
+
+  const LoadingScreen = () => (
+    <div className="flex flex-col items-center justify-center h-full p-8 text-gray-500">
+      <Loader className="w-8 h-8 animate-spin text-indigo-500" />
+      <p className="mt-4 text-lg font-semibold">
+        {isAuthReady ? 'Loading workouts from the cloud...' : 'Connecting to the database...'}
+      </p>
+      {userId && <p className="text-xs mt-2 break-all">User ID: {userId}</p>}
+    </div>
+  );
+
+  const WorkoutHistoryCard = ({ workout }) => {
+    const totalExercises = workout.exercises.length;
+    const totalSets = workout.exercises.reduce((acc, ex) => acc + ex.sets.length, 0);
+    const totalVolume = workout.exercises.reduce((exAcc, ex) =>
+      exAcc + ex.sets.reduce((setAcc, set) => setAcc + calculateSetVolume(set), 0)
+    , 0);
+
+    return (
+      <div className="bg-white p-4 rounded-xl shadow-lg border-t-4 border-indigo-500 mb-4 transition duration-300 hover:shadow-xl">
+        <div className="flex justify-between items-center">
+          <h3 className="text-lg font-bold text-gray-800 flex items-center">
+            <Calendar className="w-5 h-5 mr-2 text-indigo-500" />
+            {formatTimestamp(workout.startTime)}
+          </h3>
+          <span className={`text-xs font-medium px-2 py-1 rounded-full ${workout.status === 'completed' ? 'bg-green-100 text-green-700' : 'bg-red-100 text-red-700'}`}>
+            {workout.status.toUpperCase()}
+          </span>
+        </div>
+        <div className="mt-3 grid grid-cols-3 gap-2 text-center border-t pt-3">
+          <div>
+            <p className="text-xs text-gray-500 uppercase">Exercises</p>
+            <p className="font-semibold text-gray-800">{totalExercises}</p>
+          </div>
+          <div>
+            <p className="text-xs text-gray-500 uppercase">Total Sets</p>
+            <p className="font-semibold text-gray-800">{totalSets}</p>
+          </div>
+          <div>
+            <p className="text-xs text-gray-500 uppercase">Total Volume</p>
+            <p className="font-semibold text-gray-800">{totalVolume.toLocaleString()}</p>
+          </div>
+        </div>
+        <div className="mt-4 space-y-2 max-h-40 overflow-y-auto pr-2">
+            {workout.exercises.map((ex, index) => (
+                <p key={index} className="text-sm text-gray-700 truncate">
+                    <HardHat className="inline w-3 h-3 mr-1 text-gray-400"/>
+                    {ex.name} ({ex.sets.length} Sets)
+                </p>
+            ))}
+        </div>
+      </div>
+    );
+  };
+
+  const ExerciseLogger = ({ exercise, exIndex, isCurrent }) => {
+    const totalExVolume = useMemo(() =>
+      exercise.sets.reduce((acc, set) => acc + calculateSetVolume(set), 0)
+    , [exercise.sets]);
+
+    return (
+      <div className="bg-white p-4 rounded-xl shadow-md mb-6 border-l-4 border-indigo-500">
+        <div className="flex justify-between items-center mb-3">
+          {isCurrent ? (
+            <input
+              type="text"
+              value={exercise.name}
+              onChange={(e) => updateExerciseName(exIndex, e.target.value)}
+              className="text-xl font-bold text-gray-800 border-b-2 border-transparent focus:border-indigo-500 focus:outline-none p-1 -ml-1 w-full"
+              placeholder="Exercise Name"
+            />
+          ) : (
+            <h3 className="text-xl font-bold text-gray-800">{exercise.name}</h3>
+          )}
+
+          {isCurrent && (
+            <button
+              onClick={() => deleteExercise(exIndex)}
+              className="text-red-500 hover:text-red-700 p-2 rounded-full transition duration-150"
+              title="Delete Exercise"
+            >
+              <Trash2 className="w-5 h-5" />
+            </button>
+          )}
+        </div>
+
+        <p className="text-sm text-gray-500 mb-4">Total Volume: {totalExVolume.toLocaleString()}</p>
+
+        {/* Sets Table Header */}
+        <div className="grid grid-cols-10 text-xs font-semibold text-gray-600 border-b pb-2 mb-2">
+          <span className="col-span-1">#</span>
+          <span className="col-span-4 text-center">Weight (kg/lbs)</span>
+          <span className="col-span-3 text-center">Reps</span>
+          <span className="col-span-2 text-center">Complete</span>
+        </div>
+
+        {/* Sets Rows */}
+        <div className="space-y-2">
+          {exercise.sets.map((set, setIndex) => (
+            <div key={setIndex} className="grid grid-cols-10 items-center text-sm">
+              <span className="col-span-1 font-medium text-gray-700">{setIndex + 1}</span>
+
+              {/* Weight Input */}
+              <div className="col-span-4 px-1">
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  value={set.weight === 0 && set.reps === 0 && set.completed === false ? '' : set.weight}
+                  onChange={(e) => updateSet(exIndex, setIndex, 'weight', e.target.value)}
+                  disabled={!isCurrent}
+                  className={`w-full text-center border rounded-md p-1 focus:ring-indigo-500 focus:border-indigo-500 transition duration-150 ${isCurrent ? 'bg-indigo-50 border-indigo-200' : 'bg-gray-50 border-gray-200 cursor-not-allowed'}`}
+                  placeholder="Weight"
+                />
+              </div>
+
+              {/* Reps Input */}
+              <div className="col-span-3 px-1">
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  value={set.weight === 0 && set.reps === 0 && set.completed === false ? '' : set.reps}
+                  onChange={(e) => updateSet(exIndex, setIndex, 'reps', e.target.value)}
+                  disabled={!isCurrent}
+                  className={`w-full text-center border rounded-md p-1 focus:ring-indigo-500 focus:border-indigo-500 transition duration-150 ${isCurrent ? 'bg-indigo-50 border-indigo-200' : 'bg-gray-50 border-gray-200 cursor-not-allowed'}`}
+                  placeholder="Reps"
+                />
+              </div>
+
+              {/* Complete Checkbox */}
+              <div className="col-span-2 flex justify-center">
+                <button
+                  onClick={() => updateSet(exIndex, setIndex, 'completed', !set.completed)}
+                  disabled={!isCurrent}
+                  className={`p-2 rounded-full transition duration-150 ${
+                    set.completed ? 'bg-green-500 text-white shadow-lg' : 'bg-gray-200 text-gray-500 hover:bg-gray-300'
+                  } ${!isCurrent ? 'opacity-50 cursor-not-allowed' : ''}`}
+                  title={set.completed ? "Mark Incomplete" : "Mark Complete"}
+                >
+                  <Check className="w-4 h-4"/>
+                </button>
+              </div>
+
+              {/* Delete Button */}
+              {isCurrent && (
+                <div className="col-span-1 flex justify-center">
+                    <button
+                        onClick={() => deleteSet(exIndex, setIndex)}
+                        className="text-gray-400 hover:text-red-500 transition duration-150 p-1"
+                        title="Delete Set"
+                    >
+                        <X className="w-4 h-4" />
+                    </button>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {isCurrent && (
+          <button
+            onClick={() => addSet(exIndex)}
+            className="mt-4 w-full flex items-center justify-center py-2 px-4 border border-dashed border-indigo-300 text-indigo-600 rounded-lg hover:bg-indigo-50 transition duration-150"
+          >
+            <Plus className="w-4 h-4 mr-2" /> Add Set
+          </button>
+        )}
+      </div>
+    );
+  };
+
+
+  const CurrentWorkoutView = () => (
+    <div className="p-4 sm:p-6 bg-gray-50 min-h-screen">
+      <div className="flex justify-between items-center mb-6">
+        <h1 className="text-2xl sm:text-3xl font-extrabold text-indigo-700 flex items-center">
+          <ChevronsRight className="w-6 h-6 mr-2" /> Current Workout
+        </h1>
+        <button
+          onClick={endWorkout}
+          className="bg-red-500 text-white font-semibold py-2 px-4 rounded-full shadow-lg hover:bg-red-600 transition duration-300 flex items-center"
+        >
+          <LogOut className="w-4 h-4 mr-2" /> End Workout
+        </button>
+      </div>
+
+      <p className="text-sm text-gray-500 mb-6">
+        <Calendar className="inline w-4 h-4 mr-1"/> Started: {formatTimestamp(activeWorkout.startTime)}
+      </p>
+
+      {/* Exercise List */}
+      <div className="space-y-6">
+        {activeWorkout.exercises.map((exercise, index) => (
+          <ExerciseLogger
+            key={index}
+            exercise={exercise}
+            exIndex={index}
+            isCurrent={true}
+          />
+        ))}
+      </div>
+
+      {/* Add Exercise Button */}
+      <button
+        onClick={addExercise}
+        className="w-full mt-8 py-3 px-4 bg-indigo-600 text-white font-bold rounded-xl shadow-xl hover:bg-indigo-700 transition duration-300 flex items-center justify-center text-lg"
+      >
+        <Plus className="w-5 h-5 mr-2" /> Add New Exercise
+      </button>
+    </div>
+  );
+
+  const HistoryView = () => (
+    <div className="p-4 sm:p-6 bg-gray-50 min-h-screen">
+      <h1 className="text-2xl sm:text-3xl font-extrabold text-indigo-700 mb-6 flex items-center">
+        <Calendar className="w-6 h-6 mr-2" /> Workout History
+      </h1>
+      {workouts.length > 0 ? (
+        workouts.filter(w => w.status === 'completed').map(workout => (
+          <WorkoutHistoryCard key={workout.id} workout={workout} />
+        ))
+      ) : (
+        <div className="text-center p-8 bg-white rounded-xl shadow-lg">
+          <p className="text-gray-500 font-medium">No completed workouts yet. Start a session!</p>
+        </div>
+      )}
+    </div>
+  );
+
+  const NoActiveWorkoutView = () => (
+    <div className="flex flex-col items-center justify-center h-full p-8 text-center bg-gray-50 min-h-screen">
+      <HardHat className="w-16 h-16 text-indigo-500 mb-4" />
+      <h1 className="text-2xl font-bold text-gray-800 mb-2">Ready to Lift?</h1>
+      <p className="text-gray-600 mb-6 max-w-sm">
+        You don't have an active workout session running. Hit the button below to start tracking your sets and reps!
+      </p>
+      <button
+        onClick={startNewWorkout}
+        className="bg-indigo-600 text-white font-bold py-3 px-6 rounded-full shadow-xl hover:bg-indigo-700 transition duration-300 text-lg flex items-center"
+      >
+        <Plus className="w-5 h-5 mr-2" /> Start New Workout
+      </button>
+      <div className="mt-8 pt-4 border-t w-full max-w-md">
+        <p className="text-sm text-gray-500">
+          Or view your <button onClick={() => setViewMode('history')} className="text-indigo-600 hover:text-indigo-800 underline">History</button>
+        </p>
+      </div>
+    </div>
+  );
+
+  // --- MAIN RENDER ---
+
+  if (isLoading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen bg-gray-100">
+        <LoadingScreen />
+      </div>
+    );
+  }
+
+  return (
+    <div className="font-sans antialiased min-h-screen bg-gray-100">
+      {/* Top Navigation */}
+      <nav className="bg-white shadow-md sticky top-0 z-10">
+        <div className="max-w-xl mx-auto flex justify-between items-center p-4">
+          <div className="text-2xl font-black text-indigo-600 tracking-tight flex items-center">
+            <HardHat className="w-6 h-6 mr-2"/> GymLog
+          </div>
+          <div className="flex space-x-2">
+            <button
+              onClick={() => setViewMode('current')}
+              className={`py-2 px-3 sm:px-4 rounded-full text-sm font-semibold transition duration-200 ${
+                viewMode === 'current' ? 'bg-indigo-600 text-white shadow-md' : 'text-gray-600 hover:bg-gray-100'
+              }`}
+            >
+              Current
+            </button>
+            <button
+              onClick={() => setViewMode('history')}
+              className={`py-2 px-3 sm:px-4 rounded-full text-sm font-semibold transition duration-200 ${
+                viewMode === 'history' ? 'bg-indigo-600 text-white shadow-md' : 'text-gray-600 hover:bg-gray-100'
+              }`}
+            >
+              History
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <main className="max-w-xl mx-auto pb-20">
+        {viewMode === 'current' && (activeWorkout ? <CurrentWorkoutView /> : <NoActiveWorkoutView />)}
+        {viewMode === 'history' && <HistoryView />}
+      </main>
+
+      {/* Footer / Info */}
+      <footer className="fixed bottom-0 left-0 right-0 bg-white border-t border-gray-200 p-3 text-center text-xs text-gray-500">
+        <p className="break-all">App ID: {appId}</p>
+        <p className="break-all">User ID: {userId}</p>
+      </footer>
+    </div>
+  );
+};
+
+export default App;
